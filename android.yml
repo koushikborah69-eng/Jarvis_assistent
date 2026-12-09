@@ -1,0 +1,1269 @@
+name: Build Jarvis APK
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Android SDK & Gradle Wrapper
+        run: |
+          export ANDROID_HOME=/usr/local/lib/android/sdk
+          export ANDROID_SDK_ROOT=$ANDROID_HOME
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null 2>&1 || true
+          sudo apt-get update -y
+          sudo apt-get install -y gradle
+          gradle wrapper --gradle-version 8.7 --no-daemon
+
+      - name: Create Project Files
+        run: |
+          cat << 'EOF' > settings.gradle
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "JarvisApp"
+          include ':app'
+          EOF
+
+          cat << 'EOF' > build.gradle
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+              id 'org.jetbrains.kotlin.android' version '1.9.24' apply false
+          }
+          EOF
+
+          cat << 'EOF' > gradle.properties
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          EOF
+
+          mkdir -p app/src/main/java/com/jarvis/app app/src/main/res/drawable
+          cat << 'EOF' > app/build.gradle
+          plugins {
+              id 'com.android.application'
+              id 'org.jetbrains.kotlin.android'
+          }
+
+          android {
+              namespace 'com.jarvis.app'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId "com.jarvis.app"
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 6
+                  versionName "1.5"
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+
+              kotlinOptions {
+                  jvmTarget = '17'
+              }
+          }
+
+          dependencies {
+              implementation 'androidx.core:core-ktx:1.13.1'
+              implementation 'androidx.appcompat:appcompat:1.7.0'
+              implementation 'com.google.android.material:material:1.12.0'
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/res/drawable/jarvis_panel_bg.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android">
+              <solid android:color="#0E1726" />
+              <stroke android:width="1dp" android:color="#1E3A5F" />
+              <corners android:radius="14dp" />
+          </shape>
+          EOF
+
+          cat << 'EOF' > app/src/main/res/drawable/jarvis_btn_cyan.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android">
+              <solid android:color="#0891B2" />
+              <stroke android:width="1dp" android:color="#22D3EE" />
+              <corners android:radius="12dp" />
+          </shape>
+          EOF
+
+          cat << 'EOF' > app/src/main/res/drawable/jarvis_btn_dark.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android">
+              <solid android:color="#132035" />
+              <stroke android:width="1dp" android:color="#264368" />
+              <corners android:radius="12dp" />
+          </shape>
+          EOF
+
+          cat << 'EOF' > app/src/main/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+              <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+              <uses-permission android:name="android.permission.READ_CALL_LOG" />
+              <uses-permission android:name="android.permission.ANSWER_PHONE_CALLS" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+
+              <application
+                  android:label="Jarvis AI"
+                  android:theme="@style/Theme.Material3.DayNight.NoActionBar">
+
+                  <service
+                      android:name=".JarvisForegroundService"
+                      android:exported="false"
+                      android:foregroundServiceType="microphone" />
+
+                  <service
+                      android:name=".JarvisNotificationListener"
+                      android:exported="true"
+                      android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.service.notification.NotificationListenerService" />
+                      </intent-filter>
+                  </service>
+
+                  <receiver
+                      android:name=".IncomingCallReceiver"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.PHONE_STATE" />
+                      </intent-filter>
+                  </receiver>
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+              </application>
+          </manifest>
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/jarvis/app/JarvisForegroundService.kt
+          package com.jarvis.app
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.os.Build
+          import android.os.IBinder
+          import androidx.annotation.RequiresApi
+          import androidx.core.app.NotificationCompat
+
+          class JarvisForegroundService : Service() {
+
+              override fun onCreate() {
+                  super.onCreate()
+                  AppContextHolder.appContext = applicationContext
+                  createChannel()
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  val openIntent = Intent(this, MainActivity::class.java).apply {
+                      flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                  }
+                  val pendingIntent = PendingIntent.getActivity(
+                      this,
+                      0,
+                      openIntent,
+                      PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                  )
+
+                  val notification: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
+                      .setContentTitle("JARVIS AI — ACTIVE")
+                      .setContentText("Voice & alerts listening loop active, boss.")
+                      .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                      .setOngoing(true)
+                      .setContentIntent(pendingIntent)
+                      .build()
+
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                      startForegroundMic(notification)
+                  } else {
+                      startForeground(NOTIF_ID, notification)
+                  }
+
+                  return START_STICKY
+              }
+
+              @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+              private fun startForegroundMic(notification: Notification) {
+                  startForeground(
+                      NOTIF_ID,
+                      notification,
+                      ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                  )
+              }
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              private fun createChannel() {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      val mgr = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                      val channel = NotificationChannel(
+                          CHANNEL_ID,
+                          "Jarvis Active Loop",
+                          NotificationManager.IMPORTANCE_LOW
+                      )
+                      mgr.createNotificationChannel(channel)
+                  }
+              }
+
+              companion object {
+                  const val CHANNEL_ID = "jarvis_active_loop_channel"
+                  const val NOTIF_ID = 1042
+              }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/jarvis/app/JarvisBus.kt
+          package com.jarvis.app
+
+          import android.app.RemoteInput
+          import android.content.Intent
+          import android.os.Bundle
+
+          object JarvisBus {
+              var onLiveEvent: ((String, Boolean) -> Unit)? = null
+              var lastMessageSender: String? = null
+              var lastMessageText: String? = null
+              var lastReplyAction: android.app.Notification.Action? = null
+
+              fun sendQuickReply(replyText: String): Boolean {
+                  val action = lastReplyAction ?: return false
+                  val inputs = action.remoteInputs ?: return false
+                  val bundle = Bundle()
+                  for (input in inputs) {
+                      if (input.allowFreeFormInput) {
+                          bundle.putCharSequence(input.resultKey, replyText)
+                      }
+                  }
+                  val fillIntent = Intent().addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  RemoteInput.addResultsToIntent(inputs, fillIntent, bundle)
+                  return try {
+                      action.actionIntent.send(
+                          AppContextHolder.appContext,
+                          0,
+                          fillIntent
+                      )
+                      true
+                  } catch (_: Exception) {
+                      false
+                  }
+              }
+          }
+
+          object AppContextHolder {
+              lateinit var appContext: android.content.Context
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/jarvis/app/JarvisNotificationListener.kt
+          package com.jarvis.app
+
+          import android.app.Notification
+          import android.content.pm.PackageManager
+          import android.service.notification.NotificationListenerService
+          import android.service.notification.StatusBarNotification
+
+          class JarvisNotificationListener : NotificationListenerService() {
+
+              private var lastNotifiedKey: String? = null
+              private var lastNotifiedTime: Long = 0L
+
+              override fun onListenerConnected() {
+                  super.onListenerConnected()
+                  AppContextHolder.appContext = applicationContext
+              }
+
+              override fun onNotificationPosted(sbn: StatusBarNotification?) {
+                  sbn ?: return
+                  if (sbn.packageName == packageName) return
+
+                  val extras = sbn.notification.extras ?: return
+                  val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
+                  val text = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim()
+                      ?.ifEmpty { extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty() }
+                      .orEmpty()
+
+                  if (text.isBlank()) return
+
+                  val appName = try {
+                      val info = packageManager.getApplicationInfo(sbn.packageName, 0)
+                      packageManager.getApplicationLabel(info).toString()
+                  } catch (_: PackageManager.NameNotFoundException) {
+                      sbn.packageName
+                  }
+
+                  val dedupKey = "$appName|$title|$text"
+                  val now = System.currentTimeMillis()
+                  if (dedupKey == lastNotifiedKey && (now - lastNotifiedTime) < 4000L) return
+                  lastNotifiedKey = dedupKey
+                  lastNotifiedTime = now
+
+                  val senderLabel = if (title.isNotBlank()) "$title ($appName)" else appName
+                  JarvisBus.lastMessageSender = senderLabel
+                  JarvisBus.lastMessageText = text
+                  JarvisBus.lastReplyAction = sbn.notification.actions?.firstOrNull { act ->
+                      act.remoteInputs?.any { it.allowFreeFormInput } == true
+                  }
+
+                  val speakLine = if (title.isNotBlank()) {
+                      "Boss, $appName par $title ka message aaya hai: $text"
+                  } else {
+                      "Boss, $appName ka message aaya hai: $text"
+                  }
+
+                  AppContextHolder.appContext = applicationContext
+                  JarvisBus.onLiveEvent?.invoke(speakLine, true)
+              }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/jarvis/app/IncomingCallReceiver.kt
+          package com.jarvis.app
+
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+          import android.telephony.TelephonyManager
+
+          class IncomingCallReceiver : BroadcastReceiver() {
+
+              private var lastAnnouncedNumber: String? = null
+              private var lastAnnouncedAt: Long = 0L
+
+              override fun onReceive(context: Context?, intent: Intent?) {
+                  if (context == null || intent?.action != TelephonyManager.ACTION_PHONE_STATE_CHANGED) return
+                  AppContextHolder.appContext = context.applicationContext
+
+                  val state = intent.getStringExtra(TelephonyManager.EXTRA_STATE)
+                  if (state == TelephonyManager.EXTRA_STATE_RINGING) {
+                      val incoming = intent.getStringExtra(TelephonyManager.EXTRA_INCOMING_NUMBER)?.trim()
+                      val callerText = if (!incoming.isNullOrBlank()) incoming else "ek caller"
+                      val now = System.currentTimeMillis()
+                      if (callerText == lastAnnouncedNumber && (now - lastAnnouncedAt) < 5000L) return
+                      lastAnnouncedNumber = callerText
+                      lastAnnouncedAt = now
+
+                      JarvisBus.onLiveEvent?.invoke("Boss, incoming call aa rahi hai: $callerText", true)
+                  }
+              }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/jarvis/app/MainActivity.kt
+          package com.jarvis.app
+
+          import android.Manifest
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.graphics.Color
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.provider.Settings
+          import android.speech.RecognitionListener
+          import android.speech.RecognizerIntent
+          import android.speech.SpeechRecognizer
+          import android.speech.tts.TextToSpeech
+          import android.telecom.TelecomManager
+          import android.view.View
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.core.content.ContextCompat
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+
+          class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
+
+              private lateinit var tts: TextToSpeech
+              private var ttsReady = false
+              private var activeMaleVoiceName: String? = null
+              private var deepJarvisMode = true
+
+              private var speechRecognizer: SpeechRecognizer? = null
+              private var continuousMicEnabled = true
+              private var isListeningNow = false
+              private val handler = Handler(Looper.getMainLooper())
+              private var lastProcessedCommand = ""
+              private var lastProcessedTime = 0L
+
+              private lateinit var lockBox: LinearLayout
+              private lateinit var mainBox: LinearLayout
+              private lateinit var pinLabel: TextView
+              private lateinit var pinField: EditText
+              private lateinit var statusView: TextView
+              private lateinit var logView: TextView
+              private lateinit var scrollView: ScrollView
+              private lateinit var cmdField: EditText
+              private lateinit var micToggleBtn: Button
+
+              private val prefs by lazy {
+                  getSharedPreferences("jarvis_app_prefs", Context.MODE_PRIVATE)
+              }
+
+              private val permissionLauncher =
+                  registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+                      appendMsg("Jarvis: Permissions update ho gayi hain, boss.")
+                      startForegroundServiceSafe()
+                      if (continuousMicEnabled) {
+                          scheduleContinuousListen(400L)
+                      }
+                  }
+
+              private val restartRunnable = Runnable {
+                  if (continuousMicEnabled && !isFinishing) {
+                      startInlineRecognizer()
+                  }
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  AppContextHolder.appContext = applicationContext
+                  deepJarvisMode = prefs.getBoolean("deep_jarvis_mode", true)
+                  continuousMicEnabled = prefs.getBoolean("continuous_mic_enabled", true)
+                  tts = TextToSpeech(this, this)
+                  setupScreen()
+                  requestRuntimePermissions()
+                  checkPinState()
+
+                  JarvisBus.onLiveEvent = { alertText, shouldSpeak ->
+                      runOnUiThread {
+                          appendMsg("Jarvis Alert: $alertText")
+                          if (shouldSpeak) {
+                              say(alertText, detectLocale(alertText))
+                          }
+                      }
+                  }
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  if (mainBox.visibility == View.VISIBLE) {
+                      startForegroundServiceSafe()
+                      if (continuousMicEnabled) {
+                          scheduleContinuousListen(350L)
+                      }
+                  }
+              }
+
+              override fun onInit(status: Int) {
+                  if (status == TextToSpeech.SUCCESS) {
+                      ttsReady = true
+                      selectMaleVoice(Locale("hi", "IN"))
+                  }
+              }
+
+              private fun startForegroundServiceSafe() {
+                  try {
+                      val intent = Intent(this, JarvisForegroundService::class.java)
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                          ContextCompat.startForegroundService(this, intent)
+                      } else {
+                          startService(intent)
+                      }
+                  } catch (_: Exception) {
+                  }
+              }
+
+              private fun stopForegroundServiceSafe() {
+                  try {
+                      stopService(Intent(this, JarvisForegroundService::class.java))
+                  } catch (_: Exception) {
+                  }
+              }
+
+              private fun applyVoiceProfile() {
+                  if (!ttsReady) return
+                  if (deepJarvisMode) {
+                      tts.setPitch(0.76f)
+                      tts.setSpeechRate(0.97f)
+                  } else {
+                      tts.setPitch(0.92f)
+                      tts.setSpeechRate(1.03f)
+                  }
+              }
+
+              private fun selectMaleVoice(preferredLocale: Locale) {
+                  if (!ttsReady) return
+                  val voices = tts.voices ?: emptySet()
+                  val maleCandidate = voices.firstOrNull { v ->
+                      val n = v.name.lowercase(Locale.ROOT)
+                      val matchesLang = v.locale.language == preferredLocale.language ||
+                          v.locale.language == "en" ||
+                          v.locale.language == "hi"
+                      matchesLang && (n.contains("male") || n.contains("-m-") || n.endsWith("-m") || n.contains("man"))
+                  } ?: voices.firstOrNull { v ->
+                      val n = v.name.lowercase(Locale.ROOT)
+                      n.contains("male") || n.contains("-m-") || n.endsWith("-m")
+                  }
+
+                  if (maleCandidate != null) {
+                      activeMaleVoiceName = maleCandidate.name
+                      tts.voice = maleCandidate
+                  } else {
+                      tts.language = preferredLocale
+                  }
+                  applyVoiceProfile()
+              }
+
+              private fun requestRuntimePermissions() {
+                  val needed = mutableListOf(
+                      Manifest.permission.RECORD_AUDIO,
+                      Manifest.permission.READ_PHONE_STATE,
+                      Manifest.permission.READ_CALL_LOG
+                  )
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      needed.add(Manifest.permission.ANSWER_PHONE_CALLS)
+                  }
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                      needed.add(Manifest.permission.POST_NOTIFICATIONS)
+                  }
+                  val missing = needed.filter {
+                      ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+                  }
+                  if (missing.isNotEmpty()) {
+                      permissionLauncher.launch(missing.toTypedArray())
+                  }
+              }
+
+              private fun updateStatusBar() {
+                  if (!::statusView.isInitialized) return
+                  val voiceLabel = if (deepJarvisMode) "DEEP MALE" else "NORMAL"
+                  val micLabel = when {
+                      !continuousMicEnabled -> "MIC LOOP: OFF"
+                      isListeningNow -> "MIC LOOP: LISTENING"
+                      else -> "MIC LOOP: STANDBY"
+                  }
+                  statusView.text = "HUD ONLINE  •  VOICE: $voiceLabel  •  $micLabel"
+                  if (::micToggleBtn.isInitialized) {
+                      micToggleBtn.text = if (continuousMicEnabled) {
+                          "CONTINUOUS MIC: ON (TAP TO PAUSE)"
+                      } else {
+                          "CONTINUOUS MIC: OFF (TAP TO START)"
+                      }
+                  }
+              }
+
+              private fun scheduleContinuousListen(delayMs: Long) {
+                  handler.removeCallbacks(restartRunnable)
+                  if (!continuousMicEnabled) {
+                      updateStatusBar()
+                      return
+                  }
+                  if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                      return
+                  }
+                  handler.postDelayed(restartRunnable, delayMs)
+              }
+
+              private fun ensureRecognizer(): SpeechRecognizer? {
+                  if (!SpeechRecognizer.isRecognitionAvailable(this)) return null
+                  if (speechRecognizer == null) {
+                      speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
+                          setRecognitionListener(object : RecognitionListener {
+                              override fun onReadyForSpeech(params: Bundle?) {
+                                  isListeningNow = true
+                                  updateStatusBar()
+                              }
+
+                              override fun onBeginningOfSpeech() {}
+                              override fun onRmsChanged(rmsdB: Float) {}
+                              override fun onBufferReceived(buffer: ByteArray?) {}
+
+                              override fun onEndOfSpeech() {
+                                  isListeningNow = false
+                                  updateStatusBar()
+                              }
+
+                              override fun onError(error: Int) {
+                                  isListeningNow = false
+                                  updateStatusBar()
+                                  if (continuousMicEnabled) {
+                                      scheduleContinuousListen(850L)
+                                  }
+                              }
+
+                              override fun onResults(results: Bundle?) {
+                                  isListeningNow = false
+                                  val spoken = results
+                                      ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                                      ?.firstOrNull()
+                                      .orEmpty()
+                                      .trim()
+
+                                  if (spoken.isNotEmpty()) {
+                                      val now = System.currentTimeMillis()
+                                      val isDuplicate = spoken.equals(lastProcessedCommand, ignoreCase = true) &&
+                                          (now - lastProcessedTime) < 2500L
+                                      if (!isDuplicate) {
+                                          lastProcessedCommand = spoken
+                                          lastProcessedTime = now
+                                          cmdField.setText(spoken)
+                                          processInput(spoken)
+                                      }
+                                  }
+                                  updateStatusBar()
+                                  if (continuousMicEnabled) {
+                                      scheduleContinuousListen(650L)
+                                  }
+                              }
+
+                              override fun onPartialResults(partialResults: Bundle?) {}
+                              override fun onEvent(eventType: Int, params: Bundle?) {}
+                          })
+                      }
+                  }
+                  return speechRecognizer
+              }
+
+              private fun startInlineRecognizer() {
+                  if (!continuousMicEnabled) return
+                  if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                      return
+                  }
+                  val rec = ensureRecognizer() ?: return
+                  try {
+                      rec.cancel()
+                      val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                          putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                          putExtra(RecognizerIntent.EXTRA_LANGUAGE, "hi-IN")
+                          putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+                      }
+                      rec.startListening(intent)
+                  } catch (_: Exception) {
+                      isListeningNow = false
+                      updateStatusBar()
+                      scheduleContinuousListen(1200L)
+                  }
+              }
+
+              private fun stopInlineRecognizer() {
+                  handler.removeCallbacks(restartRunnable)
+                  isListeningNow = false
+                  try {
+                      speechRecognizer?.stopListening()
+                      speechRecognizer?.cancel()
+                  } catch (_: Exception) {
+                  }
+                  updateStatusBar()
+              }
+
+              private fun setupScreen() {
+                  val container = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setBackgroundColor(Color.parseColor("#070B14"))
+                      setPadding(28, 42, 28, 28)
+                  }
+
+                  lockBox = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setBackgroundResource(R.drawable.jarvis_panel_bg)
+                      setPadding(28, 28, 28, 28)
+                  }
+                  pinLabel = TextView(this).apply {
+                      textSize = 19f
+                      setTextColor(Color.parseColor("#E2E8F0"))
+                  }
+                  pinField = EditText(this).apply {
+                      hint = "PIN daalo (4+ digits)"
+                      setHintTextColor(Color.parseColor("#64748B"))
+                      setTextColor(Color.parseColor("#38BDF8"))
+                      inputType = android.text.InputType.TYPE_CLASS_NUMBER or
+                          android.text.InputType.TYPE_NUMBER_VARIATION_PASSWORD
+                  }
+                  val unlockBtn = Button(this).apply {
+                      text = "INITIALIZE JARVIS"
+                      setTextColor(Color.WHITE)
+                      setBackgroundResource(R.drawable.jarvis_btn_cyan)
+                  }
+
+                  lockBox.addView(pinLabel)
+                  lockBox.addView(pinField)
+                  lockBox.addView(unlockBtn)
+
+                  mainBox = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      visibility = View.GONE
+                  }
+
+                  val title = TextView(this).apply {
+                      text = "JARVIS AI v1.5  //  HUD COMMAND"
+                      textSize = 20f
+                      setTextColor(Color.parseColor("#22D3EE"))
+                  }
+
+                  statusView = TextView(this).apply {
+                      text = "HUD ONLINE  •  VOICE: DEEP MALE  •  MIC LOOP: STANDBY"
+                      textSize = 12f
+                      setTextColor(Color.parseColor("#67E8F9"))
+                      setBackgroundResource(R.drawable.jarvis_panel_bg)
+                      setPadding(20, 14, 20, 14)
+                  }
+
+                  scrollView = ScrollView(this).apply {
+                      layoutParams = LinearLayout.LayoutParams(
+                          LinearLayout.LayoutParams.MATCH_PARENT,
+                          360
+                      )
+                      setBackgroundResource(R.drawable.jarvis_panel_bg)
+                      setPadding(20, 16, 20, 16)
+                  }
+                  logView = TextView(this).apply {
+                      text = "Jarvis v1.5 online, boss. Mic loop active hai — 'युटुब ओपन करो' या 'YouTube खोलो' bol kar dekho."
+                      textSize = 14f
+                      setTextColor(Color.parseColor("#E2E8F0"))
+                  }
+                  scrollView.addView(logView)
+
+                  cmdField = EditText(this).apply {
+                      hint = "Command likho ya mic se bolo..."
+                      setHintTextColor(Color.parseColor("#64748B"))
+                      setTextColor(Color.parseColor("#F8FAFC"))
+                      setBackgroundResource(R.drawable.jarvis_panel_bg)
+                      setPadding(20, 16, 20, 16)
+                  }
+
+                  val sendBtn = Button(this).apply {
+                      text = "EXECUTE COMMAND"
+                      setTextColor(Color.WHITE)
+                      setBackgroundResource(R.drawable.jarvis_btn_cyan)
+                  }
+
+                  micToggleBtn = Button(this).apply {
+                      text = "CONTINUOUS MIC: ON (TAP TO PAUSE)"
+                      setTextColor(Color.parseColor("#67E8F9"))
+                      setBackgroundResource(R.drawable.jarvis_btn_dark)
+                  }
+
+                  val notifPermBtn = Button(this).apply {
+                      text = "NOTIFICATION ACCESS"
+                      setTextColor(Color.parseColor("#E2E8F0"))
+                      setBackgroundResource(R.drawable.jarvis_btn_dark)
+                  }
+                  val memBtn = Button(this).apply {
+                      text = "MEMORIES"
+                      setTextColor(Color.parseColor("#E2E8F0"))
+                      setBackgroundResource(R.drawable.jarvis_btn_dark)
+                  }
+                  val clearMemBtn = Button(this).apply {
+                      text = "CLEAR NOTES"
+                      setTextColor(Color.parseColor("#E2E8F0"))
+                      setBackgroundResource(R.drawable.jarvis_btn_dark)
+                  }
+                  val clearChatBtn = Button(this).apply {
+                      text = "CLEAR LOG"
+                      setTextColor(Color.parseColor("#E2E8F0"))
+                      setBackgroundResource(R.drawable.jarvis_btn_dark)
+                  }
+
+                  fun addSpaced(parent: LinearLayout, view: View, topMargin: Int = 12) {
+                      val lp = LinearLayout.LayoutParams(
+                          LinearLayout.LayoutParams.MATCH_PARENT,
+                          LinearLayout.LayoutParams.WRAP_CONTENT
+                      ).apply { topMargin = topMargin }
+                      parent.addView(view, lp)
+                  }
+
+                  mainBox.addView(title)
+                  addSpaced(mainBox, statusView, 10)
+                  addSpaced(mainBox, scrollView, 12)
+                  addSpaced(mainBox, cmdField, 12)
+                  addSpaced(mainBox, sendBtn, 10)
+                  addSpaced(mainBox, micToggleBtn, 10)
+                  addSpaced(mainBox, notifPermBtn, 10)
+                  addSpaced(mainBox, memBtn, 10)
+                  addSpaced(mainBox, clearMemBtn, 10)
+                  addSpaced(mainBox, clearChatBtn, 10)
+
+                  container.addView(lockBox)
+                  container.addView(mainBox)
+                  setContentView(container)
+
+                  unlockBtn.setOnClickListener { handlePin() }
+                  sendBtn.setOnClickListener {
+                      val txt = cmdField.text.toString().trim()
+                      if (txt.isNotEmpty()) {
+                          cmdField.text.clear()
+                          processInput(txt)
+                      }
+                  }
+                  micToggleBtn.setOnClickListener {
+                      continuousMicEnabled = !continuousMicEnabled
+                      prefs.edit().putBoolean("continuous_mic_enabled", continuousMicEnabled).apply()
+                      if (continuousMicEnabled) {
+                          startForegroundServiceSafe()
+                          scheduleContinuousListen(200L)
+                          val msg = "Continuous mic loop chalu kar diya hai, boss."
+                          appendMsg("Jarvis: $msg")
+                          say(msg, Locale("hi", "IN"))
+                      } else {
+                          stopInlineRecognizer()
+                          stopForegroundServiceSafe()
+                          val msg = "Continuous mic loop rok diya hai, boss."
+                          appendMsg("Jarvis: $msg")
+                          say(msg, Locale("hi", "IN"))
+                      }
+                      updateStatusBar()
+                  }
+                  notifPermBtn.setOnClickListener {
+                      try {
+                          startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                      } catch (_: Exception) {
+                          appendMsg("Jarvis: Notification settings khul nahi paayi, boss.")
+                      }
+                  }
+                  memBtn.setOnClickListener { showMemories() }
+                  clearMemBtn.setOnClickListener { clearMemories() }
+                  clearChatBtn.setOnClickListener {
+                      logView.text = "Jarvis: Log clear ho gaya hai, boss."
+                      say("Log clear ho gaya hai, boss.", Locale("hi", "IN"))
+                  }
+              }
+
+              private fun checkPinState() {
+                  val saved = prefs.getString("pin", null)
+                  pinLabel.text = if (saved == null) {
+                      "Naya PIN set karo"
+                  } else {
+                      "PIN daal kar unlock karo"
+                  }
+              }
+
+              private fun handlePin() {
+                  val input = pinField.text.toString().trim()
+                  if (input.length < 4) {
+                      pinLabel.text = "Kam se kam 4 ank daalo"
+                      return
+                  }
+                  val saved = prefs.getString("pin", null)
+                  if (saved == null) {
+                      prefs.edit().putString("pin", input).apply()
+                      pinField.text.clear()
+                      unlock("PIN set ho gaya boss. Jarvis HUD aur mic loop online hai.")
+                  } else if (input == saved) {
+                      pinField.text.clear()
+                      unlock("Welcome back boss. Mic listening mode ready hai.")
+                  } else {
+                      pinField.text.clear()
+                      pinLabel.text = "Galat PIN, dobara koshish karo"
+                  }
+              }
+
+              private fun unlock(msg: String) {
+                  lockBox.visibility = View.GONE
+                  mainBox.visibility = View.VISIBLE
+                  startForegroundServiceSafe()
+                  updateStatusBar()
+                  appendMsg("Jarvis: $msg")
+                  say(msg, Locale("hi", "IN"))
+                  if (continuousMicEnabled) {
+                      scheduleContinuousListen(900L)
+                  }
+              }
+
+              private fun detectLocale(text: String): Locale {
+                  for (ch in text) {
+                      val code = Character.UnicodeBlock.of(ch)
+                      if (code == Character.UnicodeBlock.BENGALI) return Locale("as", "IN")
+                      if (code == Character.UnicodeBlock.DEVANAGARI) return Locale("hi", "IN")
+                      if (code == Character.UnicodeBlock.TAMIL) return Locale("ta", "IN")
+                      if (code == Character.UnicodeBlock.TELUGU) return Locale("te", "IN")
+                      if (code == Character.UnicodeBlock.KANNADA) return Locale("kn", "IN")
+                      if (code == Character.UnicodeBlock.MALAYALAM) return Locale("ml", "IN")
+                      if (code == Character.UnicodeBlock.GUJARATI) return Locale("gu", "IN")
+                      if (code == Character.UnicodeBlock.GURMUKHI) return Locale("pa", "IN")
+                      if (code == Character.UnicodeBlock.ARABIC) return Locale("ar")
+                      if (code == Character.UnicodeBlock.CYRILLIC) return Locale("ru")
+                      if (code == Character.UnicodeBlock.CJK_UNIFIED_IDEOGRAPHS) return Locale.CHINESE
+                  }
+                  return if (text.any { it.code in 0x41..0x7A }) Locale.US else Locale("hi", "IN")
+              }
+
+              private fun normalizeAppName(raw: String): String {
+                  val s = raw.lowercase(Locale.ROOT).trim()
+                  return when {
+                      s.contains("यूट्यूब") || s.contains("युटुब") || s.contains("youtube") || s.contains("yt") -> "youtube"
+                      s.contains("व्हाट्सएप") || s.contains("whatsapp") -> "whatsapp"
+                      s.contains("इंस्टाग्राम") || s.contains("instagram") || s.contains("insta") -> "instagram"
+                      s.contains("क्रोम") || s.contains("chrome") || s.contains("ब्राउज़र") -> "chrome"
+                      s.contains("कैमरा") || s.contains("camera") -> "camera"
+                      s.contains("सेटिंग") || s.contains("settings") -> "settings"
+                      s.contains("गैलरी") || s.contains("gallery") || s.contains("फोटो") -> "photos"
+                      s.contains("मैसेज") || s.contains("messages") || s.contains("sms") -> "messages"
+                      s.contains("फोन") || s.contains("phone") || s.contains("कॉल") -> "phone"
+                      else -> s
+                  }
+              }
+
+              private fun openAppByQuery(rawQuery: String) {
+                  val mapped = normalizeAppName(rawQuery)
+                  if (mapped.isEmpty()) {
+                      val msg = "Kaunsa app kholna hai boss, naam batao."
+                      appendMsg("Jarvis: $msg")
+                      say(msg, Locale("hi", "IN"))
+                      return
+                  }
+                  val pm = packageManager
+                  val mainIntent = Intent(Intent.ACTION_MAIN, null).apply {
+                      addCategory(Intent.CATEGORY_LAUNCHER)
+                  }
+                  val apps = pm.queryIntentActivities(mainIntent, PackageManager.MATCH_ALL)
+                  val match = apps.firstOrNull {
+                      val label = it.loadLabel(pm).toString().lowercase(Locale.ROOT)
+                      val pkg = it.activityInfo.packageName.lowercase(Locale.ROOT)
+                      label.contains(mapped) || pkg.contains(mapped)
+                  }
+                  if (match != null) {
+                      val label = match.loadLabel(pm).toString()
+                      val launchIntent = pm.getLaunchIntentForPackage(match.activityInfo.packageName)
+                      if (launchIntent != null) {
+                          launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                          startActivity(launchIntent)
+                          startForegroundServiceSafe()
+                          val msg = "Ji boss, $label open kar raha hoon. Mic loop active hai."
+                          appendMsg("Jarvis: $msg")
+                          say(msg, Locale("hi", "IN"))
+                          if (continuousMicEnabled) {
+                              scheduleContinuousListen(1200L)
+                          }
+                          return
+                      }
+                  }
+                  val msg = "Boss, '$rawQuery' naam ka app nahi mila."
+                  appendMsg("Jarvis: $msg")
+                  say(msg, Locale("hi", "IN"))
+              }
+
+              private fun rejectIncomingCall(): Boolean {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                      if (ContextCompat.checkSelfPermission(this, Manifest.permission.ANSWER_PHONE_CALLS) == PackageManager.PERMISSION_GRANTED) {
+                          val tm = getSystemService(Context.TELECOM_SERVICE) as? TelecomManager
+                          return try {
+                              tm?.endCall() == true
+                          } catch (_: SecurityException) {
+                              false
+                          } catch (_: Exception) {
+                              false
+                          }
+                      }
+                  }
+                  return false
+              }
+
+              private fun processInput(text: String) {
+                  appendMsg("Tum: $text")
+                  val trimmed = text.trim()
+                  val lower = trimmed.lowercase(Locale.ROOT)
+
+                  if (lower.contains("mic band") || lower.contains("mic off") || lower.contains("stop listening") ||
+                      trimmed.contains("माइक बंद") || trimmed.contains("सुनना बंद")
+                  ) {
+                      continuousMicEnabled = false
+                      prefs.edit().putBoolean("continuous_mic_enabled", false).apply()
+                      stopInlineRecognizer()
+                      stopForegroundServiceSafe()
+                      val reply = "Ji boss, continuous mic loop band kar diya hai."
+                      appendMsg("Jarvis: $reply")
+                      say(reply, Locale("hi", "IN"))
+                      return
+                  }
+
+                  if (lower.contains("mic chalu") || lower.contains("mic on") || lower.contains("start listening") ||
+                      trimmed.contains("माइक चालू") || trimmed.contains("लगातार सुनो")
+                  ) {
+                      continuousMicEnabled = true
+                      prefs.edit().putBoolean("continuous_mic_enabled", true).apply()
+                      startForegroundServiceSafe()
+                      scheduleContinuousListen(300L)
+                      val reply = "Ji boss, continuous mic loop start kar diya hai."
+                      appendMsg("Jarvis: $reply")
+                      say(reply, Locale("hi", "IN"))
+                      return
+                  }
+
+                  if (lower.contains("voice deep") || lower.contains("jarvis voice") || lower.contains("आवाज गहरी")) {
+                      deepJarvisMode = true
+                      prefs.edit().putBoolean("deep_jarvis_mode", true).apply()
+                      applyVoiceProfile()
+                      updateStatusBar()
+                      val reply = "Jarvis deep male voice activate ho gayi hai, boss."
+                      appendMsg("Jarvis: $reply")
+                      say(reply, Locale("hi", "IN"))
+                      return
+                  }
+
+                  if (lower.contains("voice normal") || lower.contains("आवाज सामान्य")) {
+                      deepJarvisMode = false
+                      prefs.edit().putBoolean("deep_jarvis_mode", false).apply()
+                      applyVoiceProfile()
+                      updateStatusBar()
+                      val reply = "Normal voice mode set ho gaya hai, boss."
+                      appendMsg("Jarvis: $reply")
+                      say(reply, Locale("hi", "IN"))
+                      return
+                  }
+
+                  if (lower.startsWith("yaad rakho:") || lower.startsWith("याद रखो:") || lower.startsWith("याद रखो ")) {
+                      val note = if (trimmed.contains(":")) trimmed.substringAfter(":").trim()
+                      else trimmed.replaceFirst(Regex("(?i)^याद रखो\\s*"), "").trim()
+                      if (note.isNotEmpty()) {
+                          val old = prefs.getString("notes", "") ?: ""
+                          val updated = if (old.isBlank()) note else "$old\n• $note"
+                          prefs.edit().putString("notes", updated).apply()
+                          val reply = "Ji boss, yaad rakh liya: $note"
+                          appendMsg("Jarvis: $reply")
+                          say(reply, Locale("hi", "IN"))
+                          return
+                      }
+                  }
+
+                  if (lower.startsWith("padho:") || lower.startsWith("read:") || lower.startsWith("parho:") ||
+                      trimmed.startsWith("पढ़ो:") || trimmed.startsWith("पढ़ो ") || trimmed.startsWith("पढो ")
+                  ) {
+                      val content = if (trimmed.contains(":")) {
+                          trimmed.substringAfter(":").trim()
+                      } else {
+                          trimmed.replaceFirst(Regex("^(पढ़ो|पढो)\\s*"), "").trim()
+                      }
+                      if (content.isNotEmpty()) {
+                          appendMsg("Jarvis (Padh raha hoon): $content")
+                          say(content, detectLocale(content))
+                          return
+                      }
+                  }
+
+                  if (lower.contains("aakhiri message") || lower.contains("last message") ||
+                      lower.contains("message padho") || trimmed.contains("आखिरी मैसेज") ||
+                      trimmed.contains("मैसेज पढ़ो") || trimmed.contains("संदेश पढ़ो")
+                  ) {
+                      val lastMsg = JarvisBus.lastMessageText
+                      val sender = JarvisBus.lastMessageSender ?: "Kisi"
+                      if (!lastMsg.isNullOrBlank()) {
+                          val msg = "Boss, $sender ka aakhiri message hai: $lastMsg"
+                          appendMsg("Jarvis: $msg")
+                          say(msg, detectLocale(lastMsg))
+                      } else {
+                          val msg = "Boss, abhi koi naya message notification record nahi hua hai."
+                          appendMsg("Jarvis: $msg")
+                          say(msg, Locale("hi", "IN"))
+                      }
+                      return
+                  }
+
+                  if (lower.startsWith("reply ") || lower.endsWith(" jawab do") || lower.endsWith(" bhej do") ||
+                      trimmed.startsWith("जवाब दो ") || trimmed.endsWith(" जवाब दो") || trimmed.endsWith(" भेज दो")
+                  ) {
+                      val replyBody = when {
+                          lower.startsWith("reply ") -> trimmed.substringAfter(" ").trim()
+                          trimmed.startsWith("जवाब दो ") -> trimmed.replaceFirst(Regex("^जवाब दो\\s*"), "").trim()
+                          lower.endsWith(" jawab do") -> trimmed.substringBeforeLast(" jawab do").trim()
+                          lower.endsWith(" bhej do") -> trimmed.substringBeforeLast(" bhej do").trim()
+                          trimmed.endsWith(" जवाब दो") -> trimmed.substringBeforeLast(" जवाब दो").trim()
+                          else -> trimmed.substringBeforeLast(" भेज दो").trim()
+                      }
+                      if (replyBody.isBlank()) {
+                          val msg = "Boss, kya reply bhejna hai woh batao."
+                          appendMsg("Jarvis: $msg")
+                          say(msg, Locale("hi", "IN"))
+                          return
+                      }
+                      val sent = JarvisBus.sendQuickReply(replyBody)
+                      val msg = if (sent) {
+                          "Ji boss, ${JarvisBus.lastMessageSender ?: "sender"} ko reply bhej diya: '$replyBody'"
+                      } else {
+                          "Boss, direct quick-reply nahi ho paaya ya koi active reply notification nahi mila."
+                      }
+                      appendMsg("Jarvis: $msg")
+                      say(msg, Locale("hi", "IN"))
+                      return
+                  }
+
+                  if (lower.contains("call kato") || lower.contains("call cut") || lower.contains("call reject") ||
+                      lower.contains("phone kato") || trimmed.contains("कॉल काटो") || trimmed.contains("कॉल कट") ||
+                      trimmed.contains("फ़ोन काटो") || trimmed.contains("फोन काटो")
+                  ) {
+                      val ended = rejectIncomingCall()
+                      val msg = if (ended) {
+                          "Ji boss, call cut kar di gayi hai."
+                      } else {
+                          "Boss, Android security ke kaaran direct call cut nahi ho paayi; call screen check karo."
+                      }
+                      appendMsg("Jarvis: $msg")
+                      say(msg, Locale("hi", "IN"))
+                      return
+                  }
+
+                  val isOpenCommand = lower.startsWith("open ") ||
+                      lower.endsWith(" kholo") ||
+                      lower.endsWith(" chala do") ||
+                      trimmed.endsWith(" ओपन करो") ||
+                      trimmed.endsWith(" खोलो") ||
+                      trimmed.endsWith(" चला दो") ||
+                      trimmed.startsWith("ओपन ") ||
+                      trimmed.startsWith("खोलो ")
+
+                  if (isOpenCommand) {
+                      val appQuery = when {
+                          lower.startsWith("open ") -> trimmed.substringAfter(" ").trim()
+                          trimmed.startsWith("ओपन ") -> trimmed.replaceFirst(Regex("^ओपन\\s*"), "").trim()
+                          trimmed.startsWith("खोलो ") -> trimmed.replaceFirst(Regex("^खोलो\\s*"), "").trim()
+                          trimmed.endsWith(" ओपन करो") -> trimmed.substringBeforeLast(" ओपन करो").trim()
+                          trimmed.endsWith(" खोलो") -> trimmed.substringBeforeLast(" खोलो").trim()
+                          trimmed.endsWith(" चला दो") -> trimmed.substringBeforeLast(" चला दो").trim()
+                          lower.endsWith(" kholo") -> trimmed.substringBeforeLast(" kholo").trim()
+                          else -> trimmed.substringBeforeLast(" chala do").trim()
+                      }
+                      openAppByQuery(appQuery)
+                      return
+                  }
+
+                  if (lower.contains("sab bhool jao") || lower.contains("notes clear") ||
+                      lower.contains("notes delete") || trimmed.contains("नोट्स साफ") || trimmed.contains("सब भूल जाओ")
+                  ) {
+                      clearMemories()
+                      return
+                  }
+
+                  if (lower.contains("time") || lower.contains("samay") || lower.contains("baje") ||
+                      trimmed.contains("समय") || trimmed.contains("टाइम") || trimmed.contains("बजे")
+                  ) {
+                      val nowTime = SimpleDateFormat("hh:mm a", Locale.getDefault()).format(Date())
+                      val reply = "Boss, abhi $nowTime hua hai."
+                      appendMsg("Jarvis: $reply")
+                      say(reply, Locale("hi", "IN"))
+                      return
+                  }
+
+                  if (lower.contains("date") || lower.contains("tarikh") || lower.contains("aaj ki") ||
+                      trimmed.contains("तारीख") || trimmed.contains("डेट") || trimmed.contains("आज की")
+                  ) {
+                      val nowDate = SimpleDateFormat("dd MMM yyyy, EEEE", Locale.getDefault()).format(Date())
+                      val reply = "Boss, aaj ki date $nowDate hai."
+                      appendMsg("Jarvis: $reply")
+                      say(reply, Locale("hi", "IN"))
+                      return
+                  }
+
+                  if (lower.contains("help") || lower.contains("commands") || trimmed.contains("मदद")) {
+                      val helpText = "Boss commands: युटुब ओपन करो, YouTube खोलो, पढ़ो ..., जवाब दो ..., कॉल काटो, समय, तारीख, माइक बंद करो."
+                      appendMsg("Jarvis: $helpText")
+                      say(helpText, Locale("hi", "IN"))
+                      return
+                  }
+
+                  val reply = "Ji boss, sun liya: '$trimmed'."
+                  appendMsg("Jarvis: $reply")
+                  say(reply, detectLocale(trimmed))
+              }
+
+              private fun showMemories() {
+                  val notes = prefs.getString("notes", "") ?: ""
+                  if (notes.isBlank()) {
+                      appendMsg("Jarvis: Abhi koi note save nahi hai, boss.")
+                  } else {
+                      appendMsg("Saved Notes:\n• $notes")
+                  }
+              }
+
+              private fun clearMemories() {
+                  prefs.edit().remove("notes").apply()
+                  val reply = "Ji boss, saare notes clear kar diye gaye hain."
+                  appendMsg("Jarvis: $reply")
+                  say(reply, Locale("hi", "IN"))
+              }
+
+              private fun appendMsg(line: String) {
+                  logView.append("\n$line")
+                  scrollView.post { scrollView.fullScroll(View.FOCUS_DOWN) }
+              }
+
+              private fun say(text: String, locale: Locale = Locale("hi", "IN")) {
+                  if (ttsReady) {
+                      if (activeMaleVoiceName == null) {
+                          selectMaleVoice(locale)
+                      } else {
+                          applyVoiceProfile()
+                      }
+                      tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "jarvis")
+                  }
+              }
+
+              override fun onDestroy() {
+                  handler.removeCallbacks(restartRunnable)
+                  try {
+                      speechRecognizer?.destroy()
+                  } catch (_: Exception) {
+                  }
+                  if (JarvisBus.onLiveEvent != null) {
+                      JarvisBus.onLiveEvent = null
+                  }
+                  if (::tts.isInitialized) {
+                      tts.stop()
+                      tts.shutdown()
+                  }
+                  super.onDestroy()
+              }
+          }
+          EOF
+
+      - name: Build Debug APK
+        run: ./gradlew assembleDebug --no-daemon
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-app-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
